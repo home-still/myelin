@@ -11,6 +11,7 @@
 
 use std::sync::Arc;
 
+use chrono::SecondsFormat;
 use futures_util::future::try_join_all;
 use rmcp::handler::server::wrapper::{Json, Parameters};
 use rmcp::model::{Implementation, ServerCapabilities, ServerInfo};
@@ -23,7 +24,7 @@ use myelin_core::llm::openai::OpenAiLlm;
 use myelin_core::model::delta::Delta;
 use myelin_core::model::evidence::{EvidenceSet, WireItem};
 use myelin_core::model::query::{Budget, MetaCondition, Mode, Recall, ScopeFilter};
-use myelin_core::model::record::{ActorId, LinkKind, RecordKind, Scope, SourceRef};
+use myelin_core::model::record::{ActorId, LinkKind, MemoryRecord, RecordKind, Scope, SourceRef};
 use myelin_core::model::evidence::EvidenceItem;
 use myelin_core::pipeline::extract::CandidateKind;
 use myelin_core::pipeline::ingest::Turn;
@@ -330,6 +331,53 @@ pub struct HitJson {
     pub meta: Option<serde_json::Map<String, serde_json::Value>>,
     /// The store the hit came from. `None` on a tenant-addressed read.
     pub store: Option<String>,
+    /// The instant the record became true, RFC 3339 in UTC. The `[YYYY-MM-DD]`
+    /// that `stamp_valid_time` puts in front of an item is this instant's UTC
+    /// day, so a caller whose days are not UTC's (an owner at UTC-6 talking at
+    /// eight in the evening) reads the wrong day off it; the instant lets the
+    /// caller name its own. `None` for a synthetic item.
+    pub t_valid: Option<String>,
+    /// `episodic`, `semantic`, `procedural` or `profile`. `None` for a
+    /// synthetic item.
+    pub kind: Option<String>,
+    /// The namespace and the agent the record was written under: what a
+    /// caller that filtered a read by them checks the answer against, and
+    /// what one that did not learns from it. `None` for a synthetic item.
+    pub namespace: Option<String>,
+    pub agent: Option<String>,
+}
+
+impl HitJson {
+    /// One hit. `record` is the ledger's row for `item.record_id`, or `None`
+    /// for a synthetic view (`[timeline]`, `[notes]`) that has no record
+    /// behind it.
+    fn of(item: &EvidenceItem, store: Option<String>, record: Option<MemoryRecord>) -> Self {
+        let (t_valid, kind, namespace, agent, meta) = match record {
+            Some(r) => (
+                Some(
+                    r.validity
+                        .t_valid
+                        .to_rfc3339_opts(SecondsFormat::Secs, true),
+                ),
+                Some(r.kind.as_str().to_string()),
+                Some(r.scope.namespace),
+                Some(r.scope.agent),
+                r.meta,
+            ),
+            None => (None, None, None, None, None),
+        };
+        Self {
+            record_id: item.record_id.to_string(),
+            source: item.source.doc.clone(),
+            score: item.score,
+            meta,
+            store,
+            t_valid,
+            kind,
+            namespace,
+            agent,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
@@ -1136,9 +1184,10 @@ impl MyelinServer {
         Ok(Json(WriteResult::from_stats(&stats)))
     }
 
-    /// `hits` for a read: per-item id, source, score, the record's `meta` and
-    /// the store the item came from. One ledger read per item (`k` is small);
-    /// a nil id is a synthetic view with no record behind it.
+    /// `hits` for a read: per-item id, source, score, the record's `meta`, its
+    /// `t_valid`, kind, namespace and agent, and the store the item came from.
+    /// One ledger read per item (`k` is small); a nil id is a synthetic view
+    /// with no record behind it.
     async fn hits_of(
         &self,
         scopes: &[ReadScope],
@@ -1146,7 +1195,7 @@ impl MyelinServer {
     ) -> Result<Vec<HitJson>, ErrorData> {
         let mut hits = Vec::with_capacity(merged.items.len());
         for (item, origin) in merged.items.iter().zip(&merged.origins) {
-            let meta = if item.record_id.is_nil() {
+            let record = if item.record_id.is_nil() {
                 None
             } else {
                 self.backend
@@ -1154,15 +1203,12 @@ impl MyelinServer {
                     .get(item.record_id)
                     .await
                     .map_err(mcp_err)?
-                    .and_then(|r| r.meta)
             };
-            hits.push(HitJson {
-                record_id: item.record_id.to_string(),
-                source: item.source.doc.clone(),
-                score: item.score,
-                meta,
-                store: scopes.get(*origin).and_then(ReadScope::store_name),
-            });
+            hits.push(HitJson::of(
+                item,
+                scopes.get(*origin).and_then(ReadScope::store_name),
+                record,
+            ));
         }
         Ok(hits)
     }
@@ -2286,5 +2332,117 @@ mod tests {
         };
         apply_operating_point(&mut off, Some(false), None, None);
         assert!(!off.select_sufficient);
+    }
+
+    /// A stored semantic fact, written by one agent into one namespace, valid
+    /// from eight minutes to two in the morning UTC: the evening before, for
+    /// anyone six hours west.
+    fn stored_fact() -> MemoryRecord {
+        use chrono::TimeZone;
+        use myelin_core::model::record::{Provenance, Salience, Trust, Validity};
+        let t_valid = chrono::Utc
+            .with_ymd_and_hms(2026, 12, 7, 1, 57, 44)
+            .unwrap();
+        MemoryRecord {
+            id: uuid::Uuid::from_u128(7),
+            kind: RecordKind::Semantic,
+            scope: Scope::new("user_memory", "voice-in-my-head@big", "voice-in-my-head"),
+            text: "Thomas never drinks coffee after noon.".into(),
+            entities: Vec::new(),
+            validity: Validity {
+                t_valid,
+                t_invalid: None,
+                t_ingested: t_valid,
+                t_expired: None,
+            },
+            provenance: Provenance {
+                source: SourceRef::doc("talk:674a9c89#4"),
+                contributed_by: ActorId::new("myelin"),
+                written_by: ActorId::new("myelin"),
+                derived_from: Vec::new(),
+            },
+            trust: Trust::asserted(),
+            salience: Salience::default(),
+            links: Vec::new(),
+            meta: None,
+        }
+    }
+
+    fn item_of(record_id: uuid::Uuid, source: &str) -> EvidenceItem {
+        use myelin_core::model::evidence::EvidenceKind;
+        use myelin_core::model::record::TrustTier;
+        EvidenceItem {
+            kind: EvidenceKind::Text,
+            value: "[2026-12-07] Thomas never drinks coffee after noon.".into(),
+            record_id,
+            source: SourceRef::doc(source),
+            score: -3.1,
+            trust: TrustTier::Asserted,
+        }
+    }
+
+    /// The `[2026-12-07]` that `stamp_valid_time` puts in front of this fact is
+    /// the UTC day; the evening it was said in Fort Worth is the sixth. A
+    /// caller can only name its own day from the instant, so the hit carries
+    /// the instant, and the scope the record was written under.
+    #[test]
+    fn a_hit_carries_the_instant_the_kind_and_the_scope_of_its_record() {
+        let record = stored_fact();
+        let hit = HitJson::of(&item_of(record.id, "talk:674a9c89#4"), None, Some(record));
+        let wire = serde_json::to_value(&hit).unwrap();
+
+        assert_eq!(wire["t_valid"], "2026-12-07T01:57:44Z");
+        assert_eq!(wire["kind"], "semantic");
+        assert_eq!(wire["namespace"], "voice-in-my-head");
+        assert_eq!(wire["agent"], "voice-in-my-head@big");
+        assert_eq!(wire["source"], "talk:674a9c89#4");
+    }
+
+    /// `[timeline]` and `[notes]` are views over several records, with a nil
+    /// id: they have no instant, kind or scope of their own to report.
+    #[test]
+    fn a_synthetic_item_reports_no_record_fields() {
+        let hit = HitJson::of(&item_of(uuid::Uuid::nil(), "timeline"), None, None);
+        let wire = serde_json::to_value(&hit).unwrap();
+
+        for field in ["t_valid", "kind", "namespace", "agent", "meta"] {
+            assert!(wire[field].is_null(), "{field} should be null: {wire}");
+        }
+    }
+
+    /// The hit's wire names are a contract with every caller: the ones that
+    /// shipped (`record_id`, `source`, `score`, `meta`, `store`) stay, and the
+    /// four added ones are named as callers will read them.
+    #[test]
+    fn the_hit_wire_names_are_the_contract() {
+        let record = stored_fact();
+        let hit = HitJson::of(
+            &item_of(record.id, "doc"),
+            Some("memory".into()),
+            Some(record),
+        );
+        let wire = serde_json::to_value(&hit).unwrap();
+        let mut names: Vec<&str> = wire
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            [
+                "agent",
+                "kind",
+                "meta",
+                "namespace",
+                "record_id",
+                "score",
+                "source",
+                "store",
+                "t_valid"
+            ]
+        );
+        assert_eq!(wire["store"], "memory");
     }
 }

@@ -83,11 +83,16 @@ takes integer bounds `gt`, `gte`, `lt`, `lte` and needs at least one. Keys
 match `^[a-z_][a-z0-9_]*$`; a malformed filter is refused with
 `invalid_params`. Index the keys you filter on with `--meta-index KEY:KIND` at
 startup, or the filter scans payloads. `filter` is not supported while the
-graph channel is on. `hits` is `[{record_id, source, score, meta}]`, one per
-item; `meta` is `null` for records without any and for synthetic items such as
-`[timeline]`. Each hit also carries `store`, the name of the store it came from
-(`null` on a tenant-addressed read). `investigate` takes the same `filter` and
-returns the same `hits`.
+graph channel is on. `hits` is `[{record_id, source, score, meta, store,
+t_valid, kind, namespace, agent}]`, one per item; `meta` is `null` for records
+without any and for synthetic items such as `[timeline]`. `store` is the name
+of the store the hit came from (`null` on a tenant-addressed read). `t_valid`
+is the instant the record became true, RFC 3339 in UTC: the `[YYYY-MM-DD]`
+that `stamp_valid_time` puts in front of an item is that instant's UTC day, so
+a caller whose days are not UTC's names its own day from `t_valid`. `kind`,
+`namespace` and `agent` are the record's own, so a caller that filtered a read
+by scope can check every hit against it. A synthetic item has `null` for all
+of them. `investigate` takes the same `filter` and returns the same `hits`.
 
 ### `investigate` — agentic search→reflect loop
 
