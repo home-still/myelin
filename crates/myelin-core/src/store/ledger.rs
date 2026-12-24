@@ -90,10 +90,10 @@ macro_rules! readable_anchor {
 /// The live records per namespace of one tenant, or of the one namespace that
 /// `$of` names. Two statements, not one with `(? IS NULL OR namespace = ?)`:
 /// behind that SQLite takes `record_inventory` for the tenant alone, and the
-/// count of one document walked every record of its store. `hs distill` asks
-/// for it after each document it writes: 103 times in 45 minutes, 1.5 to 6.5 s
-/// each and 71 GB read from the disk (big, 2026-12-23), against 0.05 ms.
-/// Binds, in order: tenant, the namespace when `$of` has one, now x3.
+/// count of one namespace walked every record of its tenant: 530 to 820 ms on
+/// 432,001 records in memory, more from the disk, against 0.05 ms (big,
+/// 2026-12-24). Binds, in order: tenant, the namespace when `$of` has one,
+/// now x3.
 macro_rules! live_per_namespace {
     ($of:literal) => {
         concat!(
