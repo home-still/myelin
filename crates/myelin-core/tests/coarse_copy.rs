@@ -26,7 +26,7 @@ async fn coarse_copy_of(store: &QdrantStore) -> Option<(TurboQuantBitSize, Memor
         .expect("the collection is there");
     let config = info.result.expect("a result").config.expect("a config");
     match config.quantization_config?.quantization? {
-        Quantization::Turbo(copy) => Some((copy.bits(), copy.memory())),
+        Quantization::Turboquant(copy) => Some((copy.bits(), copy.memory())),
         other => panic!("another copy than the one asked for: {other:?}"),
     }
 }

@@ -428,7 +428,7 @@ impl QdrantStore {
             .and_then(|info| info.config)
             .and_then(|config| config.quantization_config)
             .and_then(|config| config.quantization);
-        if there != Some(Quantization::Turbo(coarse_copy())) {
+        if there != Some(Quantization::Turboquant(coarse_copy())) {
             self.client
                 .update_collection(
                     UpdateCollectionBuilder::new(&self.collection)
