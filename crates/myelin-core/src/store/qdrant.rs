@@ -20,13 +20,15 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, SecondsFormat, Utc};
+use qdrant_client::qdrant::quantization_config::Quantization;
 use qdrant_client::qdrant::{
     CreateCollectionBuilder, CreateFieldIndexCollectionBuilder, DeleteCollectionBuilder,
-    DeletePointsBuilder, Distance, Document, FieldType, Filter, GetPointsBuilder, Modifier,
+    DeletePointsBuilder, Distance, Document, FieldType, Filter, GetPointsBuilder, Memory, Modifier,
     MultiVectorComparator, MultiVectorConfigBuilder, NamedVectors, PointId, PointStruct,
-    PointsIdsList, Query, QueryPointsBuilder, ScrollPointsBuilder, SearchParamsBuilder,
-    SetPayloadPointsBuilder, SparseVectorParamsBuilder,
-    SparseVectorsConfigBuilder, UpdateStatus, UpsertPointsBuilder, Value, Vector, VectorInput,
+    PointsIdsList, QuantizationSearchParamsBuilder, Query, QueryPointsBuilder, ScrollPointsBuilder,
+    SearchParamsBuilder, SetPayloadPointsBuilder, SparseVectorParamsBuilder,
+    SparseVectorsConfigBuilder, TurboQuantBitSize, TurboQuantization, TurboQuantizationBuilder,
+    UpdateCollectionBuilder, UpdateStatus, UpsertPointsBuilder, Value, Vector, VectorInput,
     VectorParamsBuilder, VectorsConfigBuilder,
 };
 use qdrant_client::{Payload, Qdrant};
@@ -298,6 +300,31 @@ pub struct PayloadSnapshot {
     pub t_invalid: Option<i64>,
 }
 
+/// The dense vectors once more, four bits a number, held in memory
+/// (TurboQuant, doi:10.48550/arXiv.2504.19874). A search walks the graph
+/// through these, and only what it returns is read in full from the disk.
+///
+/// A beam of 512 compares some 40,000 vectors, and each one that is not in
+/// the page cache is a read of its own. big has no memory left for that
+/// cache: a dense search of 591,267 points took 1.0 to 2.0 s there, against
+/// the 10 ms measured with the vectors in memory ([`QdrantConfig::dense_hnsw_ef`]).
+/// Measured on a copy of that collection on big, top 50 of 150 queries
+/// against exact search (2026-12-24):
+///
+/// | searched through | recall@50 | exact first hit | median | the full vectors cold |
+/// |---|---|---|---|---|
+/// | the full vectors | 0.994 | 148/150 | 141 ms | 564 ms |
+/// | four bits, what is returned checked in full | 0.993 | 148/150 | 8 ms | 98 ms |
+/// | four bits alone | 0.952 | 136/150 | 4 ms | 14 ms |
+///
+/// The copy is an eighth of the vectors: 0.3 GB for those points.
+fn coarse_copy() -> TurboQuantization {
+    TurboQuantizationBuilder::new()
+        .bits(TurboQuantBitSize::Bits4)
+        .memory(Memory::Pinned)
+        .build()
+}
+
 pub struct QdrantStore {
     client: Qdrant,
     collection: String,
@@ -333,10 +360,11 @@ impl QdrantStore {
         .await
     }
 
-    /// Create the collection and its payload indexes if absent. Idempotent.
+    /// Create the collection and its payload indexes if absent, and give one
+    /// that is there its [`coarse_copy`]. Idempotent.
     pub async fn ensure_collection(&self, dense_dim: u64, late: bool) -> Result<()> {
         if self.exists().await? {
-            return Ok(());
+            return self.ensure_coarse_copy().await;
         }
 
         let mut vectors = VectorsConfigBuilder::default();
@@ -360,7 +388,8 @@ impl QdrantStore {
             .create_collection(
                 CreateCollectionBuilder::new(&self.collection)
                     .vectors_config(vectors)
-                    .sparse_vectors_config(sparse),
+                    .sparse_vectors_config(sparse)
+                    .quantization_config(coarse_copy()),
             )
             .await?;
 
@@ -386,6 +415,36 @@ impl QdrantStore {
                 .await?;
         }
         Ok(())
+    }
+
+    /// Qdrant makes the copy behind the searches, one segment after the other
+    /// (165 s for 591,267 points), and answers from the full vectors until then.
+    async fn ensure_coarse_copy(&self) -> Result<()> {
+        let there = self
+            .client
+            .collection_info(&self.collection)
+            .await?
+            .result
+            .and_then(|info| info.config)
+            .and_then(|config| config.quantization_config)
+            .and_then(|config| config.quantization);
+        if there != Some(Quantization::Turbo(coarse_copy())) {
+            self.client
+                .update_collection(
+                    UpdateCollectionBuilder::new(&self.collection)
+                        .quantization_config(coarse_copy()),
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// How every dense search is made: the beam, and what it returns checked
+    /// against the full vectors, which Qdrant leaves out at four bits.
+    fn dense_params(&self) -> SearchParamsBuilder {
+        SearchParamsBuilder::default()
+            .hnsw_ef(self.dense_hnsw_ef)
+            .quantization(QuantizationSearchParamsBuilder::default().rescore(true))
     }
 
     /// Index `meta.{key}` so a [`MetaCondition`] on it is served from an index
@@ -594,7 +653,7 @@ impl QdrantStore {
             .using(DENSE)
             .filter(filter)
             .limit(limit + TIE_PROBE_EXTRA)
-            .params(SearchParamsBuilder::default().hnsw_ef(self.dense_hnsw_ef))
+            .params(self.dense_params())
             .into();
         let response = read_retrying("query", QDRANT_RETRY_FIRST_BACKOFF, || {
             self.client.query(request.clone())
@@ -725,7 +784,7 @@ impl QdrantStore {
                 .using(DENSE)
                 .filter(filter.clone())
                 .limit(limit + TIE_PROBE_EXTRA)
-                .params(SearchParamsBuilder::default().hnsw_ef(self.dense_hnsw_ef))
+                .params(self.dense_params())
                 .with_payload(true);
             if with_vectors {
                 // Name the dense vector explicitly: `with_vectors(true)`

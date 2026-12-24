@@ -178,6 +178,10 @@ pub struct QdrantConfig {
     /// the reranker about the first 12 of each channel, so a chunk the dense
     /// channel should have ranked 2nd and did not return is never scored.
     ///
+    /// These medians are with the vectors in memory. Out of it one search
+    /// took 1 to 2 s, so the graph is walked through a coarse copy that stays
+    /// there (`coarse_copy` in [`crate::store::qdrant`]).
+    ///
     /// A segment Qdrant has built no HNSW graph for is scanned exactly,
     /// whatever this says. Zero is refused when the config is read.
     pub dense_hnsw_ef: NonZeroU64,
