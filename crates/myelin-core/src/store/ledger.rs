@@ -87,6 +87,30 @@ macro_rules! readable_anchor {
     };
 }
 
+/// The live records per namespace of one tenant, or of the one namespace that
+/// `$of` names. Two statements, not one with `(? IS NULL OR namespace = ?)`:
+/// behind that SQLite takes `record_inventory` for the tenant alone, and the
+/// count of one document walked every record of its store. `hs distill` asks
+/// for it after each document it writes: 103 times in 45 minutes, 1.5 to 6.5 s
+/// each and 71 GB read from the disk (big, 2026-12-23), against 0.05 ms.
+/// Binds, in order: tenant, the namespace when `$of` has one, now x3.
+macro_rules! live_per_namespace {
+    ($of:literal) => {
+        concat!(
+            "SELECT namespace, COUNT(*) AS n FROM record
+             WHERE tenant = ? ",
+            $of,
+            " AND prov_source IS NOT NULL
+               AND trust_tier <> 'quarantined'
+               AND t_valid <= ?
+               AND (t_invalid IS NULL OR t_invalid > ?)
+               AND (t_expired IS NULL OR t_expired > ?)
+             GROUP BY namespace
+             ORDER BY namespace"
+        )
+    };
+}
+
 fn state_u32(row: &SqliteRow, column: &str) -> Result<u32> {
     let v: i64 = row.get(column);
     u32::try_from(v).map_err(|_| MyelinError::Store(format!("trajectory {column} {v} is out of range")))
@@ -636,27 +660,19 @@ impl Ledger {
         now: DateTime<Utc>,
     ) -> Result<Vec<(String, i64)>> {
         let now_s = fmt_time(now);
-        let rows = sqlx::query(
-            "SELECT namespace, COUNT(*) AS n FROM record
-             WHERE tenant = ?
-               AND (? IS NULL OR namespace = ?)
-               AND prov_source IS NOT NULL
-               AND trust_tier <> 'quarantined'
-               AND t_valid <= ?
-               AND (t_invalid IS NULL OR t_invalid > ?)
-               AND (t_expired IS NULL OR t_expired > ?)
-             GROUP BY namespace
-             ORDER BY namespace",
-        )
-        .bind(tenant)
-        .bind(namespace)
-        .bind(namespace)
-        .bind(&now_s)
-        .bind(&now_s)
-        .bind(&now_s)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(sql)?;
+        let of_tenant = match namespace {
+            Some(namespace) => sqlx::query(live_per_namespace!("AND namespace = ?"))
+                .bind(tenant)
+                .bind(namespace),
+            None => sqlx::query(live_per_namespace!("")).bind(tenant),
+        };
+        let rows = of_tenant
+            .bind(&now_s)
+            .bind(&now_s)
+            .bind(&now_s)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(sql)?;
         Ok(rows
             .iter()
             .map(|r| (r.get::<String, _>("namespace"), r.get::<i64, _>("n")))
@@ -1995,5 +2011,29 @@ fn parse_meta(row: &SqliteRow) -> Result<Option<serde_json::Map<String, serde_js
             "record {}: meta is not a JSON object",
             row.get::<String, _>("id")
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn the_count_of_one_namespace_reads_only_its_own_entries() {
+        let ledger = Ledger::open_memory().await.unwrap();
+        let plan = sqlx::query(concat!(
+            "EXPLAIN QUERY PLAN ",
+            live_per_namespace!("AND namespace = ?")
+        ))
+        .fetch_all(ledger.pool())
+        .await
+        .unwrap();
+        let steps: Vec<String> = plan.iter().map(|row| row.get("detail")).collect();
+        assert!(
+            steps
+                .iter()
+                .any(|step| step.contains("record_inventory (tenant=? AND namespace=?)")),
+            "{steps:?}"
+        );
     }
 }
